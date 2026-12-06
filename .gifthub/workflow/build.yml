@@ -1,0 +1,393 @@
+name: Build PhotoCleaner APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Android Project Structure
+        run: |
+          mkdir -p app/src/main/java/com/example/photocleaner
+          mkdir -p app/src/main/res/values
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PhotoCleaner"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.2.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.photocleaner"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.photocleaner"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.12.0")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="PhotoCleaner"
+                  android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/photocleaner/MainActivity.kt
+          package com.example.photocleaner
+
+          import android.Manifest
+          import android.content.ContentUris
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.util.Size
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.IntentSenderRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.lifecycleScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          class MainActivity : AppCompatActivity() {
+
+              data class MediaItem(
+                  val id: Long,
+                  val uri: Uri,
+                  val isVideo: Boolean,
+                  val width: Int,
+                  val height: Int,
+                  val size: Long,
+                  val duration: Long,
+                  var hashes: List<Long> = emptyList()
+              ) {
+                  val qualityScore: Long
+                      get() = (width.toLong() * height.toLong() * 10000L) + (size / 1024L)
+              }
+
+              private lateinit var statusText: TextView
+              private lateinit var scanButton: Button
+              private lateinit var deleteButton: Button
+              private var lowQualityDuplicates: List<Uri> = emptyList()
+
+              private val trashLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartIntentSenderForResult()
+              ) { result ->
+                  if (result.resultCode == RESULT_OK) {
+                      Toast.makeText(this, "저화질 중복 파일 ${lowQualityDuplicates.size}개를 휴지통으로 보냈습니다.", Toast.LENGTH_LONG).show()
+                      lowQualityDuplicates = emptyList()
+                      deleteButton.isEnabled = false
+                      statusText.text = "정리가 완료되었습니다."
+                  }
+              }
+
+              private val permissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { permissions ->
+                  if (permissions.values.all { it }) {
+                      startPrecisionScan()
+                  } else {
+                      Toast.makeText(this, "사진 및 동영상 접근 권한이 필요합니다.", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(60, 120, 60, 60)
+                  }
+
+                  statusText = TextView(this).apply {
+                      text = "스캔 버튼을 누르면 사진과 동영상을 정밀 분석합니다."
+                      textSize = 16f
+                      setPadding(0, 0, 0, 60)
+                  }
+
+                  scanButton = Button(this).apply {
+                      text = "1. 중복 사진·동영상 정밀 스캔"
+                      setOnClickListener { checkPermissionsAndScan() }
+                  }
+
+                  deleteButton = Button(this).apply {
+                      text = "2. 저화질 중복 파일 일괄 정리 (휴지통)"
+                      isEnabled = false
+                      setOnClickListener { moveDuplicatesToTrash() }
+                  }
+
+                  layout.addView(statusText)
+                  layout.addView(scanButton)
+                  layout.addView(deleteButton)
+                  setContentView(layout)
+              }
+
+              private fun checkPermissionsAndScan() {
+                  val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+                  } else {
+                      arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                  }
+
+                  if (perms.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
+                      startPrecisionScan()
+                  } else {
+                      permissionLauncher.launch(perms)
+                  }
+              }
+
+              private fun startPrecisionScan() {
+                  scanButton.isEnabled = false
+                  deleteButton.isEnabled = false
+                  statusText.text = "갤러리 미디어 목록을 불러오는 중..."
+
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      val allMedia = loadAllMedia()
+                      withContext(Dispatchers.Main) {
+                          statusText.text = "총 ${allMedia.size}개 미디어의 화질 지문(dHash)을 정밀 추출 중..."
+                      }
+
+                      allMedia.forEachIndexed { index, item ->
+                          item.hashes = extractMediaHashes(item)
+                          if (index % 50 == 0) {
+                              withContext(Dispatchers.Main) {
+                                  statusText.text = "정밀 분석 중... (${index + 1} / ${allMedia.size})"
+                              }
+                          }
+                      }
+
+                      val toDelete = findLowQualityDuplicates(allMedia)
+                      val savedMB = toDelete.sumOf { it.size } / (1024 * 1024)
+                      lowQualityDuplicates = toDelete.map { it.uri }
+
+                      withContext(Dispatchers.Main) {
+                          scanButton.isEnabled = true
+                          deleteButton.isEnabled = lowQualityDuplicates.isNotEmpty()
+                          statusText.text = """
+                              분석 완료!
+                              - 전체 스캔: ${allMedia.size}개
+                              - 삭제 대상(저화질 중복): ${lowQualityDuplicates.size}개
+                              - 확보 가능 용량: 약 ${savedMB} MB
+                          """.trimIndent()
+                      }
+                  }
+              }
+
+              private fun loadAllMedia(): List<MediaItem> {
+                  val list = mutableListOf<MediaItem>()
+                  val collections = listOf(
+                      MediaStore.Images.Media.EXTERNAL_CONTENT_URI to false,
+                      MediaStore.Video.Media.EXTERNAL_CONTENT_URI to true
+                  )
+
+                  for ((uri, isVideo) in collections) {
+                      val projection = arrayOf(
+                          MediaStore.MediaColumns._ID,
+                          MediaStore.MediaColumns.WIDTH,
+                          MediaStore.MediaColumns.HEIGHT,
+                          MediaStore.MediaColumns.SIZE,
+                          if (isVideo) MediaStore.Video.Media.DURATION else MediaStore.MediaColumns._ID
+                      )
+                      contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                          val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                          val wCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.WIDTH)
+                          val hCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT)
+                          val sCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                          val dCol = if (isVideo) cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION) else -1
+
+                          while (cursor.moveToNext()) {
+                              val id = cursor.getLong(idCol)
+                              val contentUri = ContentUris.withAppendedId(uri, id)
+                              val w = cursor.getInt(wCol)
+                              val h = cursor.getInt(hCol)
+                              val size = cursor.getLong(sCol)
+                              val dur = if (isVideo && dCol != -1) cursor.getLong(dCol) else 0L
+                              if (size > 0) {
+                                  list.add(MediaItem(id, contentUri, isVideo, w, h, size, dur))
+                              }
+                          }
+                      }
+                  }
+                  return list
+              }
+
+              private fun extractMediaHashes(item: MediaItem): List<Long> {
+                  return try {
+                      if (!item.isVideo) {
+                          val thumb = contentResolver.loadThumbnail(item.uri, Size(64, 64), null)
+                          listOf(calculateDHash(thumb))
+                      } else {
+                          val retriever = MediaMetadataRetriever()
+                          retriever.setDataSource(this, item.uri)
+                          val durUs = item.duration * 1000L
+                          val points = listOf((durUs * 0.2).toLong(), (durUs * 0.5).toLong(), (durUs * 0.8).toLong())
+                          val hashes = points.mapNotNull { time ->
+                              retriever.getFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { calculateDHash(it) }
+                          }
+                          retriever.release()
+                          hashes
+                      }
+                  } catch (e: Exception) {
+                      emptyList()
+                  }
+              }
+
+              private fun calculateDHash(bitmap: Bitmap): Long {
+                  val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+                  var hash = 0L
+                  for (y in 0 until 8) {
+                      for (x in 0 until 8) {
+                          val p1 = scaled.getPixel(x, y)
+                          val p2 = scaled.getPixel(x + 1, y)
+                          val g1 = Color.red(p1) * 0.3 + Color.green(p1) * 0.59 + Color.blue(p1) * 0.11
+                          val g2 = Color.red(p2) * 0.3 + Color.green(p2) * 0.59 + Color.blue(p2) * 0.11
+                          if (g1 > g2) hash = hash or (1L shl (y * 8 + x))
+                      }
+                  }
+                  return hash
+              }
+
+              private fun findLowQualityDuplicates(items: List<MediaItem>): List<MediaItem> {
+                  val validItems = items.filter { it.hashes.isNotEmpty() }
+                  val visited = BooleanArray(validItems.size)
+                  val duplicatesToDelete = mutableListOf<MediaItem>()
+
+                  for (i in validItems.indices) {
+                      if (visited[i]) continue
+                      val group = mutableListOf(validItems[i])
+                      visited[i] = true
+
+                      for (j in i + 1 until validItems.size) {
+                          if (visited[j]) continue
+                          if (isSameMedia(validItems[i], validItems[j])) {
+                              group.add(validItems[j])
+                              visited[j] = true
+                          }
+                      }
+
+                      if (group.size > 1) {
+                          val sorted = group.sortedByDescending { it.qualityScore }
+                          duplicatesToDelete.addAll(sorted.drop(1))
+                      }
+                  }
+                  return duplicatesToDelete
+              }
+
+              private fun isSameMedia(a: MediaItem, b: MediaItem): Boolean {
+                  if (a.isVideo != b.isVideo) return false
+                  if (a.hashes.size != b.hashes.size) return false
+
+                  if (!a.isVideo) {
+                      return java.lang.Long.bitCount(a.hashes[0] xor b.hashes[0]) <= 3
+                  } else {
+                      if (kotlin.math.abs(a.duration - b.duration) > 1500L) return false
+                      return a.hashes.zip(b.hashes).all { (h1, h2) ->
+                          java.lang.Long.bitCount(h1 xor h2) <= 4
+                      }
+                  }
+              }
+
+              private fun moveDuplicatesToTrash() {
+                  if (lowQualityDuplicates.isEmpty()) return
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      val pendingIntent = MediaStore.createTrashRequest(contentResolver, lowQualityDuplicates, true)
+                      trashLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+                  }
+              }
+          }
+          EOF
+
+      - name: Initialize Gradle Wrapper & Build Debug APK
+        run: |
+          gradle wrapper --gradle-version 8.5
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoCleaner-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
